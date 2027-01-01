@@ -540,17 +540,13 @@ struct Dashboard: View {
 }
 #else
 @main struct PrivacyApp: App {
-    @StateObject var monitor = Monitor()
+    @NSApplicationDelegateAdaptor(WatchMenu.self) var menu
     var body: some Scene {
         Window("AI Privacy Watch", id:"main") {
-            #if BUNDLED
-            FirstLaunch(model:monitor)
-            #else
-            Dashboard(model:monitor)
-            #endif
+            WatchWindow(menu:menu)
         }.defaultSize(width:1040,height:740).commands {
             CommandGroup(after:.appInfo) {
-                Button(monitor.checking ? "Checking GitHub…" : "Check for Updates…") { monitor.checkUpdates() }.disabled(monitor.checking)
+                UpdateCommand(model:menu.model)
             }
         }
     }

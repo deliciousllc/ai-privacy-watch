@@ -7,7 +7,7 @@ mkdir -p "$HOME/Applications"
 work=$(mktemp -d "$TMPDIR/ai-watch.XXXXXX")
 app="$work/$name.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-sources=(Dashboard.swift Providers.swift Rules.swift Remediation.swift Updates.swift)
+sources=(Dashboard.swift Providers.swift Rules.swift Remediation.swift Updates.swift MenuBar.swift)
 if [[ "${1:-}" == package ]]; then
   sources+=(-D BUNDLED FirstLaunch.swift)
   ditto "$2/WatchScanner" "$app/Contents/Resources/WatchScanner"
@@ -26,8 +26,8 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
 <key>CFBundleExecutable</key><string>PrivacyWatch</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleIconFile</key><string>AppIcon</string>
-<key>CFBundleShortVersionString</key><string>1.4.2</string>
-<key>CFBundleVersion</key><string>7</string>
+<key>CFBundleShortVersionString</key><string>1.5.0</string>
+<key>CFBundleVersion</key><string>8</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSHighResolutionCapable</key><true/>
 </dict></plist>

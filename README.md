@@ -39,6 +39,12 @@ Open **Beacon scan → Review cleanup and privacy options** or **Remediation**. 
 - The Claude Code and Codex buttons edit standard user configuration files. Each stores a private undo copy in the data folder, which can contain secrets. Undo requires an unchanged file. Restart the affected client. See the provider notes below for limitations.
 - Custom rules, shared API paths and native databases are review-only. Removing cached evidence cannot retract sent data or stop new requests. The app does not uninstall software.
 
+## Menu bar
+
+Click the shield for the last check, monitor status and review count. **Full Beacon Scan** opens the report and requests a fresh scan. Use **Open Dashboard**, **Providers**, **Review** or **Scan Schedule** to return to the window. Closing the dashboard hides its Dock icon and keeps the shield available.
+
+**Open at Login** is optional. It registers the menu bar app separately from the scanner. macOS may ask you to approve it in System Settings → General → Login Items & Extensions. **Quit AI Privacy Watch** removes the shield for this session. Scheduled checks continue independently. To stop scanning in the packaged app, open the dashboard and choose **Monitor → Remove background monitor**.
+
 ## Scheduling and updates
 
 **Scan schedule** saves background checks every 1, 5, 15, 30 or 60 minutes and full scans every 1, 6, 12, 24, 72 or 168 hours. The defaults are one minute and one day. A full scan also runs background checks. Manual full scans take priority. Longer intervals may miss connections.
@@ -92,10 +98,10 @@ The installer builds locally and ad-hoc signs the bundle. For a live smoke test 
 
 ```bash
 work=$(mktemp -d)
-swiftc -parse-as-library -D DASHBOARD_TEST Dashboard.swift Providers.swift Rules.swift Remediation.swift Updates.swift -o "$work/test" && "$work/test" "$work/overview.png"
+swiftc -parse-as-library -D DASHBOARD_TEST Dashboard.swift Providers.swift Rules.swift Remediation.swift Updates.swift MenuBar.swift -o "$work/test" && "$work/test" "$work/overview.png"
 ```
 
-For a compiled installation, choose **Monitor → Remove background monitor** before quitting and moving the app to Trash. To remove the monitor as well, follow the login job instructions below. The dashboard requires the current monitor snapshot format.
+Turn off **Open at Login** in the shield menu if enabled. For a compiled installation, choose **Monitor → Remove background monitor** before quitting and moving the app to Trash. To remove the monitor as well, follow the login job instructions below. The dashboard requires the current monitor snapshot format.
 
 ## Check status from the source folder
 
