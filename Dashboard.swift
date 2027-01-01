@@ -67,6 +67,10 @@ struct Snapshot: Decodable {
     @Published var data: Snapshot?
     @Published var failure = ""
     @Published var busy = false
+    @Published var checking = false
+    @Published var acting = false
+    @Published var feedback = ""
+    @Published var schedule = Schedule.load()
     @Published var scanError = ""
     @Published var reviewed: Set<String>
     let defaults: UserDefaults
@@ -75,7 +79,7 @@ struct Snapshot: Decodable {
         reviewed = Set(defaults.stringArray(forKey:"reviewed") ?? [])
         if providerList.firstRun { page = .providers }
     }
-    var stale: Bool { Date().timeIntervalSince1970 - (data?.scan ?? 0) > 180 }
+    var stale: Bool { Date().timeIntervalSince1970 - (data?.scan ?? 0) > Double(schedule.minutes * 60 + 120) }
     var pending: [Event] { (data?.events ?? []).reversed().filter { $0.important && !reviewed.contains($0.id) } }
     func reload() {
         do {
@@ -105,6 +109,8 @@ struct Snapshot: Decodable {
     private var queued = false
     func scan() {
         guard !busy else { queued = true; return }
+        do { try Data().write(to:folder.appendingPathComponent("scan-now"),options:.atomic) }
+        catch { scanError = "Could not request a scan."; return }
         busy = true
         scanError = ""
         let task = Process()
@@ -129,11 +135,13 @@ struct Snapshot: Decodable {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case overview = "Overview", review = "Review", history = "Activity", network = "Destinations", apps = "Applications", permissions = "Permissions", providers = "Providers", report = "Beacon scan", rules = "Detection rules"
+    case overview = "Overview", review = "Review", history = "Activity", network = "Destinations", apps = "Applications", permissions = "Permissions", providers = "Providers", report = "Beacon scan", rules = "Detection rules", remediation = "Remediation", schedule = "Scan schedule"
     var id: String { rawValue }
     var symbol: String {
         switch self {
         case .rules: return "slider.horizontal.3"
+        case .remediation: return "shield.lefthalf.filled"
+        case .schedule: return "clock"
         case .report: return "antenna.radiowaves.left.and.right"
         case .providers: return "plus.app"
         case .overview: return "square.grid.2x2"
@@ -189,7 +197,7 @@ struct Dashboard: View {
                     }.buttonStyle(.plain).accessibilityLabel(item.rawValue)
                 }
                 Spacer()
-                Label(model.stale ? "Scan overdue" : (model.providerList.monitored.contains(where:{$0.enabled}) ? "Scanning every minute" : "Monitoring off"), systemImage:"circle.fill")
+                Label(model.stale ? "Scan overdue" : (model.providerList.monitored.contains(where:{$0.enabled}) ? "Checks every \(model.schedule.minutes) min" : "Monitoring off"), systemImage:"circle.fill")
                     .foregroundStyle(model.stale ? Color.orange : accent).font(.caption.bold()).padding(.bottom,6)
                 Button("Open data folder",systemImage:"folder") { NSWorkspace.shared.open(folder) }.buttonStyle(.plain)
             }.padding(14).frame(width:206).background(.thinMaterial)
@@ -199,7 +207,7 @@ struct Dashboard: View {
                     Text(page.rawValue).font(.title.bold())
                     Spacer()
                     Button(model.busy ? "Scanning…" : "Full scan",systemImage:"arrow.clockwise") { model.fullScan() }
-                        .disabled(model.busy)
+                        .disabled(model.busy || model.acting)
                 }.padding(.horizontal,24).frame(height:64)
                 Divider()
             ScrollView {
@@ -208,7 +216,14 @@ struct Dashboard: View {
                     if !model.scanError.isEmpty { Text(model.scanError).foregroundStyle(.orange) }
                     if let d = model.data {
                         header(d)
-                        if model.stale { Text("Data is more than three minutes old. The Mac may have been asleep.").foregroundStyle(.orange) }
+                        if !model.feedback.isEmpty {
+                            HStack {
+                                Text(model.feedback).fixedSize(horizontal:false,vertical:true)
+                                Spacer()
+                                Button("Dismiss") { model.feedback = "" }
+                            }
+                        }
+                        if model.stale { Text("The scheduled check is overdue. The Mac may have been asleep.").foregroundStyle(.orange) }
                         if !d.errors.isEmpty { Panel("Monitor warnings") { lines(d.errors) } }
                         if [Page.history,.review,.network,.apps].contains(page) {
                             TextField("Filter by app, host or keyword",text:$model.query).textFieldStyle(.roundedBorder)
@@ -216,6 +231,8 @@ struct Dashboard: View {
                         switch page {
                         case .rules: rulePanel()
                         case .report: report(d)
+                        case .remediation: remediation(d)
+                        case .schedule: schedulePanel()
                         case .providers: providers(d)
                         case .overview: overview(d)
                         case .review:
@@ -230,7 +247,7 @@ struct Dashboard: View {
                 }.padding(24).frame(maxWidth:1060,alignment:.leading)
             }.id(page)
             }
-        }.tint(accent).frame(minWidth:860,minHeight:560)
+        }.tint(accent).frame(minWidth:860,minHeight:620)
         .onAppear { model.reload() }.onReceive(timer) { _ in model.reload() }
         .onChange(of:page) { _,_ in model.query = "" }
     }
@@ -265,6 +282,7 @@ struct Dashboard: View {
             }
         } else if let report = d.report {
             Panel("Cached tracking indicators") {
+                Button("Review cleanup and privacy options",systemImage:"shield") { page = .remediation }
                 Text("Full scan  ·  " + Date(timeIntervalSince1970:report.time).formatted(date:.abbreviated,time:.standard)).foregroundStyle(.secondary)
                 if !report.failures.isEmpty { Text("Partial results").foregroundStyle(.orange); lines(report.failures) }
                 if report.caches.isEmpty {
@@ -333,7 +351,7 @@ struct Dashboard: View {
             }
             Panel("Coverage") {
                 Text(d.caches.joined(separator:"  ·  "))
-                Text("Samples public TCP peers and process ancestry once a minute. Short connections, UDP and internal app actions can be missed.").foregroundStyle(.secondary)
+                Text("Samples public TCP peers and process ancestry at the selected interval. Short connections, UDP and internal app actions can be missed.").foregroundStyle(.secondary)
             }
         }
     }
@@ -523,7 +541,11 @@ struct Dashboard: View {
             #else
             Dashboard(model:monitor)
             #endif
-        }.defaultSize(width:1040,height:740)
+        }.defaultSize(width:1040,height:740).commands {
+            CommandGroup(after:.appInfo) {
+                Button(monitor.checking ? "Checking GitHub…" : "Check for Updates…") { monitor.checkUpdates() }.disabled(monitor.checking)
+            }
+        }
     }
 }
 #endif

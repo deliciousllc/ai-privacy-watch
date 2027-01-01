@@ -52,17 +52,23 @@ struct FirstLaunch: View {
             if job.active {
                 Dashboard(model:model)
                     .toolbar {
-                        Menu("Monitor") {
+                        Menu {
+                            Button(model.checking ? "Checking GitHub…" : "Check for Updates…") { model.checkUpdates() }.disabled(model.checking)
+                            Button("Scan schedule…") { model.page = .schedule }
+                            Button("Remediation…") { model.page = .remediation }
+                            Divider()
                             Button("Repair background monitor") { job.configure(true,model:model) }
                             Button("Remove background monitor") { job.configure(false,model:model) }
-                        }.disabled(job.working)
+                        } label: {
+                            Text("Monitor").padding(.horizontal,10).padding(.vertical,4)
+                        }.fixedSize().padding(.horizontal,8).disabled(job.working)
                     }
             } else {
                 VStack(alignment:.leading,spacing:20) {
                     Image(systemName:"shield.lefthalf.filled").font(.system(size:50)).foregroundStyle(accent)
                     Text("AI Privacy Watch").font(.largeTitle.bold())
                     if job.installed {
-                        Text("Enable the local scanner to get started. It runs every minute while you’re logged in, even when you close this window.")
+                        Text("Enable the local scanner to get started. It runs on your chosen schedule (every minute by default) while you’re logged in, even when you close this window.")
                         Text("Choose the providers to monitor on the next screen. The scanner checks local caches, app files and connection metadata. Your results stay on this Mac.").foregroundStyle(.secondary)
                         Text("Existing choices are preserved. You can remove the login job from the Monitor menu.").font(.callout)
                         Button(job.working ? "Setting up…" : "Enable background monitor") { job.configure(true,model:model) }

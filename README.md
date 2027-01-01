@@ -23,11 +23,26 @@ Copy the following into a local coding agent that has permission to install apps
 
 ## Beacon scan and detection rules
 
-The full scan reads supported cache keys for selected providers. It runs when the selection or rules change, daily while active, and on demand. The background job checks for changes every minute. The timestamp on Beacon scan shows the last full scan.
+The full scan reads supported cache keys for selected providers. It runs when the selection or rules change, daily by default, and on demand. The background job checks for changes every minute by default. The timestamp on Beacon scan shows the last full scan.
 
 Counts refer to cache entries, not confirmed transmissions or installed software. A hit might be an old request, a failed request, or a usage dashboard. Check the coverage list and any read errors. An empty result cannot rule out tracking. Use the Overview protection checks and your firewall to investigate current behavior.
 
 In **Detection rules → Add rule**, give the rule a short name and an exact hostname such as `metrics.example.org`. Optionally restrict it to a case-sensitive path prefix such as `/images/`. Leave out the scheme, query strings and personal information. The host does not match subdomains automatically. Enable, edit or remove your rules here. Custom rules are local and additive. One entry may match both a built-in check and a custom rule. Removing a rule leaves previously recorded events subject to normal retention.
+
+## Remediation
+
+Open **Beacon scan → Review cleanup and privacy options** or **Remediation**. Nothing is cleaned automatically. Preview each action, confirm it and check the fresh scan for enabled providers. Historical observations stay visible.
+
+- Quit Claude Desktop. **Quarantine** moves eligible single-file entries for `s-cdn.anthropic.com` to **Open data folder → Quarantine**. **Restore latest** returns the last batch unless a newer file conflicts. Chromium may rebuild its index. **Clean** permanently deletes matching live cache files. It leaves previous quarantine batches alone.
+- **Block domain** asks macOS for administrator authorization to add tagged IPv4 and IPv6 entries in /etc/hosts. **Undo block** removes matching tags including those added by sift.sh. This applies across users, may affect sign-in and can be bypassed by some DNS clients. Restart Claude after a change.
+- The Claude Code and Codex buttons edit standard user configuration files. Each stores a private undo copy in the data folder, which can contain secrets. Undo requires an unchanged file. Restart the affected client. See the provider notes below for limitations.
+- Custom rules, shared API paths and native databases are review-only. Removing cached evidence cannot retract sent data or stop new requests. The app does not uninstall software.
+
+## Scheduling and updates
+
+**Scan schedule** saves background checks every 1, 5, 15, 30 or 60 minutes and full scans every 1, 6, 12, 24, 72 or 168 hours. The defaults are one minute and one day. A full scan also runs background checks. Manual full scans take priority. Longer intervals may miss connections.
+
+**AI Privacy Watch → Check for Updates** contacts GitHub only when requested. GitHub receives normal request metadata, including your IP. No scan results are sent. Review the release notes and choose whether to download. Watch checks the ZIP against the SHA-256 digest supplied by GitHub and keeps macOS quarantine. This checks transfer integrity and cannot protect against a compromised release account. Quit Watch, unzip and replace the app in its existing folder, then reopen it. Source installations receive the source ZIP for rebuilding.
 
 ## Build locally from source
 
@@ -76,7 +91,7 @@ The installer builds locally and ad-hoc signs the bundle. For a live smoke test 
 
 ```bash
 work=$(mktemp -d)
-swiftc -parse-as-library -D DASHBOARD_TEST Dashboard.swift Providers.swift Rules.swift -o "$work/test" && "$work/test" "$work/overview.png"
+swiftc -parse-as-library -D DASHBOARD_TEST Dashboard.swift Providers.swift Rules.swift Remediation.swift Updates.swift -o "$work/test" && "$work/test" "$work/overview.png"
 ```
 
 For a compiled installation, choose **Monitor → Remove background monitor** before quitting and moving the app to Trash. To remove the monitor as well, follow the login job instructions below. The dashboard requires the current monitor snapshot format.
@@ -93,7 +108,7 @@ Look for a recent scan and exit code 0. If you applied the optional Sift block, 
 
 ## Review observations
 
-- Every 60 seconds while logged in, launchd runs the bundled scanner or the source installation’s private copy of [watch.py](watch.py). macOS can delay background jobs. It exits after each scan.
+- Every 60 seconds while logged in, launchd runs the bundled scanner or the source installation’s private copy of [watch.py](watch.py). macOS can delay background jobs. It exits without scanning when no check is due.
 - Read the last 30 changes with the status command. For all local observations open `~/Library/Application Support/AI Privacy Watch/status.json`. Keep it private. Hostnames and IPs may identify work or services. No upload. The file retains up to 1,000 events for 30 days, 30 days of recently observed destinations, current components, warnings and latest scan counts. The first scan is silent. Subsequent Chromium counts cover changed files only.
 - The scanner reads Chromium cache keys in memory, including URLs that may contain query data. It saves only the hostname and a category. A cache entry can be stale or result from a failed request. It cannot prove receipt, payload or execution. It skips unsupported formats, missing caches and keys over 64 KiB. Cache timestamps may change on reuse.
 - Review notifications for new cache hosts, Sift image or device-check cache changes, new selected top-level app components, or new warnings. macOS notification settings for the script host may suppress alerts. A newly seen host or file is a lead. Check for an app update or recently opened integration before blocking anything.

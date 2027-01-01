@@ -254,5 +254,128 @@ n[::1]:1->[2606:4700:4700::1111]:443"""
         self.assertEqual(list(connections(data)), [("Claude TCP","1.1.1.1"), ("codex TCP","2606:4700:4700::1111")])
 
 
+class ClientTests(unittest.TestCase):
+    @patch.object(watch.subprocess, "run")
+    def test_claude_desktop_only(self, run):
+        run.return_value.returncode = 0
+        run.return_value.stdout = "/Applications/Claude Usage.app/Contents/MacOS/Claude Usage\n"
+        watch.claude_closed()
+        for name in ("Claude", "Claude Helper (Renderer)", "/Applications/Claude.app/Contents/MacOS/Claude"):
+            run.return_value.stdout = name
+            self.assertRaises(watch.ActionError, watch.claude_closed)
+
+
+class RemediationTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.home = Path(temp.name).resolve()
+        self.cache = self.home / "Claude/Cache.noindex/Cache_Data"
+        self.cache.mkdir(parents=True)
+        (self.home / "Claude/Cache").symlink_to("Cache.noindex")
+        self.file = self.cache / "0123456789abcdef_0"
+        self.write_key(self.file, watch.SIFT)
+        for mock in (patch.object(watch, "STATE", self.home), patch.object(watch, "SUPPORT", self.home),
+                     patch.object(Path, "home", return_value=self.home), patch.object(watch, "claude_closed"),
+                     patch.object(watch, "HOSTS", self.home / "hosts")):
+            mock.start()
+            self.addCleanup(mock.stop)
+
+    def write_key(self, path, host):
+        key = f"https://{host}/images/a".encode()
+        path.write_bytes(MAGIC + bytes(4) + len(key).to_bytes(4, "little") + bytes(8) + key)
+
+    def apply(self, action):
+        plan = watch.remediate(action)
+        return watch.remediate(action, plan["token"])
+
+    def test_round_trip(self):
+        other = self.cache / "aaaaaaaaaaaaaaaa_0"
+        self.write_key(other, watch.SIFT + ".example.org")
+        original = self.file.read_bytes()
+        self.apply("quarantine")
+        self.assertFalse(self.file.exists())
+        self.apply("restore")
+        self.assertEqual(self.file.read_bytes(), original)
+        self.apply("clean")
+        self.assertFalse(self.file.exists())
+        self.assertTrue(other.exists())
+        self.assertRaises(watch.ActionError, watch.remediate, "restore")
+
+    def test_conflict(self):
+        self.apply("quarantine")
+        self.file.write_text("new")
+        self.assertRaises(watch.ActionError, watch.remediate, "restore")
+        self.assertEqual(self.file.read_text(), "new")
+
+    def test_changed_target(self):
+        preview = watch.remediate("clean")
+        self.assertTrue(self.file.exists())
+        self.write_key(self.cache / "bbbbbbbbbbbbbbbb_0", watch.SIFT)
+        self.assertRaises(watch.ActionError, watch.remediate, "clean", preview["token"])
+        self.assertTrue(self.file.exists())
+
+    def test_no_links_or_companions(self):
+        (self.cache / "bbbbbbbbbbbbbbbb_0").symlink_to(self.file)
+        (self.cache / "0123456789abcdef_1").touch()
+        self.assertRaises(watch.ActionError, watch.remediate, "clean")
+        self.assertRaises(watch.ActionError, watch.remediate, "../other")
+
+    def test_settings(self):
+        settings = self.home / ".claude/settings.json"
+        settings.parent.mkdir()
+        original = b'{"env":{"other":"keep"},"hooks":{}}'
+        settings.write_bytes(original)
+        self.apply("claude")
+        changed = json.loads(settings.read_bytes())
+        self.assertEqual(changed["env"]["other"], "keep")
+        self.assertEqual(changed["env"]["DISABLE_TELEMETRY"], "1")
+        self.apply("undo-claude")
+        self.assertEqual(settings.read_bytes(), original)
+        settings.write_text('{"env":{},"env":{}}')
+        self.assertRaises(watch.ActionError, watch.remediate, "claude")
+
+    def test_codex(self):
+        config = self.home / ".codex/config.toml"
+        config.parent.mkdir()
+        self.apply("codex")
+        self.assertIn("enabled = false", config.read_text())
+        self.apply("undo-codex")
+        self.assertFalse(config.exists())
+        config.write_text("[analytics]\nenabled = true\n")
+        self.apply("codex")
+        config.write_text("# new setting")
+        self.assertRaises(watch.ActionError, watch.remediate, "undo-codex")
+        self.assertEqual(config.read_text(), "# new setting")
+
+    def test_hosts(self):
+        watch.HOSTS.write_text("127.0.0.1 localhost\n")
+        with patch.object(watch.subprocess, "run") as run:
+            run.return_value.returncode = 0
+            plan = watch.remediate("block")
+            run.assert_not_called()
+            run.side_effect = lambda *a, **kw: (watch.HOSTS.write_text("\n".join(watch.HOST_LINES)), run.return_value)[1]
+            watch.remediate("block", plan["token"])
+            self.assertIn("with administrator privileges", run.call_args.args[0][-1])
+            self.assertRaises(watch.ActionError, watch.remediate, "block")
+            run.side_effect = lambda *a, **kw: (watch.HOSTS.write_text(""), run.return_value)[1]
+            self.apply("unblock")
+            self.assertIn("/usr/bin/sed", run.call_args.args[0][-1])
+
+    def test_frequency(self):
+        pref = self.home / "schedule.json"
+        pref.write_text('{"minutes":15,"hours":6}')
+        old = {"scan": 50000, "report": {"time": 50000}}
+        self.assertFalse(watch.due(old, 50100))
+        self.assertTrue(watch.due(old, 50900))
+        old["report"]["time"] = 28000
+        self.assertTrue(watch.due(old, 50100))
+        old["report"]["time"] = 50000
+        (self.home / "full-scan").touch()
+        self.assertTrue(watch.due(old, 50100))
+        pref.write_text("{}")
+        self.assertEqual(watch.schedule(), (60, 86400))
+
+
 if __name__ == "__main__":
     unittest.main()

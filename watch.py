@@ -1,4 +1,4 @@
-"""Local, read-only observations. No network clients, packet capture or DNS lookups."""
+"""Read-only scans and separately confirmed local actions. No network clients, packet capture or DNS lookups."""
 import ipaddress
 import hashlib
 import plistlib
@@ -69,6 +69,8 @@ def cache_key(stream, observe=None):
     if not 0 < length <= 65536:
         return
     key = stream.read(length)
+    if len(key) != length:
+        return
     # Chromium may prefix the actual URL with a partition key.
     return classify(key, observe)
 
@@ -399,7 +401,7 @@ def scan(old, now):
     prior = old.get("report", {})
     request = (STATE / "full-scan").stat().st_mtime_ns if (STATE / "full-scan").exists() else 0
     full = (prior.get("revision") != revision or prior.get("request") != request or old.get("enabled") != sorted(enabled)
-            or now - prior.get("time", 0) >= 86400)
+            or now - prior.get("time", 0) >= schedule()[1])
     cutoff = old.get("scan", 0) - 2
     names = [n for n in BUNDLES if allowed(n)]
     native = {k:v for k,v in NATIVE.items() if allowed(v)}
@@ -606,6 +608,269 @@ def manage_agent(enable):
         raise
 
 
+class ActionError(Exception):
+    pass
+
+
+def require(condition, message):
+    if not condition:
+        raise ActionError(message)
+
+
+def check_path(path):
+    require(path.resolve() == path and not path.is_symlink(),
+            "Unexpected link in the target path. Review it manually.")
+
+
+def confirm(action, details, token, message):
+    expected = hashlib.sha256(repr((action, details)).encode()).hexdigest()
+    if not token:
+        return {"message": message, "token": expected}
+    require(token == expected, "The target changed. Review a fresh preview.")
+
+
+def claude_closed():
+    result = subprocess.run(["/bin/ps", "-axo", "comm="], capture_output=True, text=True)
+    require(result.returncode == 0 and result.stdout.strip() and not any(
+        "/Claude.app/" in line or Path(line.strip()).name == "Claude" or
+        Path(line.strip()).name.startswith("Claude Helper")
+        for line in result.stdout.splitlines()), "Quit Claude Desktop and its helpers, then try again.")
+
+
+def sift_entry(path):
+    if not re.fullmatch(r"[a-f0-9]{16}_0", path.name) or path.is_symlink() or not path.is_file():
+        return
+    info = path.stat()
+    if info.st_nlink != 1 or info.st_uid != os.getuid():
+        return
+    with path.open("rb") as stream:
+        match = cache_key(stream)
+        if match and match[1] == SIFT:
+            return (info.st_ino, info.st_mtime_ns, info.st_size)
+
+
+def cache_action(action, token):
+    claude_closed()
+    root = SUPPORT / "Claude"
+    vault = STATE / "Quarantine"
+    check_path(vault)
+    restoring = action == "restore"
+    if restoring:
+        batches = sorted(p for p in vault.glob("*") if re.fullmatch(r"\d+-(Cache(?:\.noindex)?)", p.name))
+        require(batches, "No quarantine batch to restore.")
+        batch = batches[-1]
+        check_path(batch)
+        cache = root / batch.name.split("-", 1)[1] / "Cache_Data"
+    else:
+        paths = [root / name / "Cache_Data" for name in ("Cache.noindex", "Cache")
+                 if not (root / name).is_symlink() and (root / name / "Cache_Data").is_dir()]
+        require(len(paths) == 1, "Expected one standard Claude Desktop cache. Check the scan coverage.")
+        cache = paths[0]
+        batch = vault / (str(time.time_ns()) + "-" + cache.parent.name)
+    check_path(cache)
+    require(cache.is_dir(), "The original cache directory is missing.")
+    source, target = (batch, cache) if restoring else (cache, batch)
+    entries = {}
+    for path in sorted(source.iterdir()):
+        identity = sift_entry(path)
+        if not identity:
+            require(not restoring, "Unexpected quarantine content. Review the batch manually.")
+            continue
+        companions = list(cache.glob(path.name[:-1] + "*"))
+        if restoring:
+            require(not companions, "A newer cache entry conflicts with this batch. Nothing overwritten.")
+        elif companions != [path]:
+            continue
+        entries[path.name] = identity
+    require(entries, "No eligible single-file Claude Sift entries found. Other indicators are review-only.")
+    verb = {"restore": "Restore", "clean": "Permanently delete", "quarantine": "Quarantine"}[action]
+    note = {"restore": "This returns the files to the cache without rebuilding its index.",
+            "clean": "This cannot be undone. It does not stop future requests.",
+            "quarantine": "Files move to private local storage until restored or manually erased."}[action]
+    preview = confirm(action, (source, entries), token,
+                      f"{verb} {len(entries)} cache file(s) for {SIFT}?\n{source}\n\n{note}")
+    if preview:
+        return preview
+    claude_closed()
+    if not restoring:
+        batch.mkdir(mode=0o700, parents=True)
+    moved = []
+    try:
+        for name, identity in entries.items():
+            src, dst = source / name, target / name
+            require(sift_entry(src) == identity, "Cache changed during cleanup. Check quarantine and rescan.")
+            # link refuses to replace a file created after preview.
+            os.link(src, dst, follow_symlinks=False)
+            moved.append((src, dst))
+            src.unlink()
+    except Exception:
+        for src, dst in reversed(moved):
+            if not os.path.lexists(src):
+                os.link(dst, src, follow_symlinks=False)
+            if src.samefile(dst):
+                dst.unlink()
+        if not restoring:
+            batch.rmdir()
+        raise
+    if action == "clean":
+        for _, dst in moved:
+            dst.unlink()
+    if action != "quarantine":
+        batch.rmdir()
+    done = {"restore": "Restored", "clean": "Deleted", "quarantine": "Quarantined"}[action]
+    return {"message": f"{done} {len(entries)} Sift cache file(s). Historical events are retained."}
+
+
+HOSTS = Path("/private/etc/hosts")
+HOST_LINES = ("0.0.0.0 s-cdn.anthropic.com # ai-privacy-watch", ":: s-cdn.anthropic.com # ai-privacy-watch")
+
+
+def hosts_action(action, token):
+    check_path(HOSTS)
+    content = HOSTS.read_text()
+    lines = content.splitlines()
+    if action == "block":
+        require(not any(SIFT == item.rstrip(".") for line in lines for item in line.partition("#")[0].lower().split()[1:]),
+                "An entry already exists for this hostname. No change needed here.")
+        message = "Add IPv4 and IPv6 blocks for s-cdn.anthropic.com to /etc/hosts for all users? This may affect sign-in. Proxies or independent DNS can bypass it."
+        command = r"""printf '\n0.0.0.0 s-cdn.anthropic.com # ai-privacy-watch\n:: s-cdn.anthropic.com # ai-privacy-watch\n' >> /private/etc/hosts"""
+    else:
+        require(any(line in lines for line in HOST_LINES), "No AI Privacy Watch block found.")
+        message = "Remove only the tagged AI Privacy Watch entries for s-cdn.anthropic.com from /etc/hosts, including any added by sift.sh?"
+        command = r"""/usr/bin/sed -i '' -e '/^0\.0\.0\.0 s-cdn\.anthropic\.com # ai-privacy-watch$/d' -e '/^:: s-cdn\.anthropic\.com # ai-privacy-watch$/d' /private/etc/hosts"""
+    preview = confirm(action, content, token, message + "\n\nmacOS will ask for administrator authorization.")
+    if preview:
+        return preview
+    # Only literal commands run elevated. No input from rules, paths or preferences.
+    command = "set -e; " + command + "; /usr/bin/dscacheutil -flushcache; /usr/bin/killall -HUP mDNSResponder"
+    script = "do shell script " + json.dumps(command) + " with administrator privileges"
+    result = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True)
+    updated = HOSTS.read_text().splitlines()
+    require(result.returncode == 0 and all((line in updated) == (action == "block") for line in HOST_LINES),
+            "Authorization cancelled or update incomplete. Check the hosts block in Overview.")
+    return {"message": "Hosts file updated. Restart Claude Desktop and check sign-in."}
+
+
+def unique_keys(pairs):
+    require(len(dict(pairs)) == len(pairs), "Duplicate settings. Review the file manually.")
+    return dict(pairs)
+
+
+def opt_out(app, original):
+    if app == "claude":
+        data = json.loads(original if original is not None else b"{}", object_pairs_hook=unique_keys)
+        require(isinstance(data, dict) and isinstance(data.get("env", {}), dict), "Unexpected Claude settings format.")
+        env = data.setdefault("env", {})
+        keys = ("DISABLE_TELEMETRY", "DISABLE_ERROR_REPORTING")
+        require(any(env.get(k) != "1" for k in keys), "Claude Code opt-outs already active.")
+        env.update(dict.fromkeys(keys, "1"))
+        return (json.dumps(data, indent=2, allow_nan=False) + "\n").encode()
+    text = (original or b"").decode()
+    try:
+        import tomllib
+    except ImportError:
+        require(not text or not any(x in text for x in ('"""', "'" * 3, "\\u", "\\U")),
+                "Complex TOML requires manual review.")
+        tomllib = None
+    if tomllib:
+        config = tomllib.loads(text)
+        require(config.get("analytics", {}).get("enabled") is not False, "Codex analytics already disabled.")
+    if "analytics" in text.lower():
+        pattern = r"(?m)^(\[analytics\][ \t]*\r?\nenabled[ \t]*=[ \t]*)(true|false)(?=[ \t]*\r?$)"
+        match = re.search(pattern, text)
+        require(match and text.lower().count("analytics") == 1 and '"""' not in text and "'" * 3 not in text,
+                "Review the existing analytics section manually.")
+        require(match[2] != "false", "Codex analytics already disabled.")
+        text = text[:match.start(2)] + "false" + text[match.end(2):]
+    else:
+        text += "\n[analytics]\nenabled = false\n"
+    if tomllib:
+        require(tomllib.loads(text)["analytics"]["enabled"] is False, "Check Codex settings manually.")
+    return text.encode()
+
+
+def atomic_write(path, data):
+    import tempfile
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        temp = Path(file.name)
+        try:
+            file.write(data)
+            file.flush()
+            os.fsync(file.fileno())
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def settings_action(action, token):
+    app = action.removeprefix("undo-")
+    path = Path.home() / (".claude/settings.json" if app == "claude" else ".codex/config.toml")
+    backup = STATE / (app + "-settings.undo")
+    check_path(path)
+    check_path(backup)
+    require(path.parent.is_dir(), "No standard configuration directory found for this client.")
+    before = path.read_bytes() if path.exists() else None
+    if action.startswith("undo-"):
+        require(backup.is_file(), "No saved settings for this client.")
+        record = backup.read_bytes()
+        digest, present, raw = record.split(b"\n", 2)
+        require(before is not None and hashlib.sha256(before).hexdigest().encode() == digest,
+                "Settings changed since opt-out. Restore manually to avoid losing edits.")
+        after = raw if present == b"1" else None
+        note = "Restore the previous file and consume the backup?" if present == b"1" else "Remove the unchanged file created by Watch?"
+    else:
+        after = opt_out(app, before)
+        require(not backup.exists(), "An earlier backup exists. Review it in the data folder before making another change.")
+        note = ("Set DISABLE_TELEMETRY and DISABLE_ERROR_REPORTING to 1 in Claude Code? This may disable Remote Control. JSON formatting will change."
+                if app == "claude" else "Set analytics.enabled to false for Codex? This does not cover ChatGPT or custom exporters.")
+        note += "\nWatch keeps a private local undo copy of the original file, which may contain secrets."
+    preview = confirm(action, (before, after), token, f"{note}\n\n{path}")
+    if preview:
+        return preview
+    require((path.read_bytes() if path.exists() else None) == before, "Settings changed. Preview again.")
+    if not action.startswith("undo-"):
+        record = hashlib.sha256(after).hexdigest().encode() + (b"\n0\n" if before is None else b"\n1\n" + before)
+        atomic_write(backup, record)
+    if after is None:
+        path.unlink()
+    else:
+        atomic_write(path, after)
+    if action.startswith("undo-"):
+        backup.unlink()
+    return {"message": "Settings updated. Restart the affected client to apply changes."}
+
+
+def remediate(action, token=None):
+    check_path(STATE)
+    if action in ("clean", "quarantine", "restore"):
+        return cache_action(action, token)
+    if action in ("block", "unblock"):
+        return hosts_action(action, token)
+    if action in ("claude", "codex", "undo-claude", "undo-codex"):
+        return settings_action(action, token)
+    raise ActionError("Unknown action.")
+
+
+def schedule():
+    try:
+        prefs = json.loads((STATE / "schedule.json").read_text())
+        minutes, hours = prefs["minutes"], prefs["hours"]
+        if minutes in (1, 5, 15, 30, 60) and hours in (1, 6, 12, 24, 72, 168):
+            return minutes * 60, hours * 3600
+    except (OSError, ValueError, TypeError, KeyError):
+        pass
+    return 60, 86400
+
+
+def due(old, now):
+    interval, full = schedule()
+    last = old.get("scan", 0)
+    if not last or now < last or now - last >= interval - 3 or now - old.get("report", {}).get("time", 0) >= full:
+        return True
+    return any(p.exists() and p.stat().st_mtime >= last for p in
+               (STATE / name for name in ("scan-now", "full-scan", "monitoring.json", "rules.json")))
+
+
 def main():
     os.umask(0o077)
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -620,6 +885,15 @@ def main():
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         sys.exit("Scan already running")
+    if sys.argv[1:2] == ["remediate"]:
+        try:
+            result = remediate(*sys.argv[2:])
+        except ActionError as error:
+            result = {"error": str(error)}
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            result = {"error": "Could not complete the change. Check file formats, access and backups, then rescan."}
+        print(json.dumps(result))
+        return
     path = STATE / "status.json"
     old = json.loads(path.read_text()) if path.exists() else {}
     if sys.argv[1:] == ["status"]:
@@ -630,6 +904,8 @@ def main():
         print("Warnings", old["errors"], "Recent changes")
         for ts, label in old["events"][-30:]:
             print(time.ctime(ts), label)
+        return
+    if not sys.argv[1:] and not due(old, time.time()):
         return
     if sys.argv[1:] == ["baseline"]:
         old = {}
