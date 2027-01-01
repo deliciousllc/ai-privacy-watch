@@ -255,14 +255,43 @@ n[::1]:1->[2606:4700:4700::1111]:443"""
 
 
 class ClientTests(unittest.TestCase):
+    def processes(self, run, *lines):
+        uid = watch.os.getuid()
+        run.return_value.returncode = 0
+        run.return_value.stdout = "\n".join(f"{uid} {line}" for line in
+                                          (f"{watch.os.getpid()} 1 WatchScanner", *lines))
+
     @patch.object(watch.subprocess, "run")
     def test_claude_desktop_only(self, run):
-        run.return_value.returncode = 0
-        run.return_value.stdout = "/Applications/Claude Usage.app/Contents/MacOS/Claude Usage\n"
+        self.processes(run, "90 1 /Applications/Claude Usage.app/Contents/MacOS/Claude Usage",
+                       "91 1 /other/chrome-native-host")
+        run.return_value.stdout += f"\n{watch.os.getuid()+1} 92 1 Claude"
         watch.claude_closed()
         for name in ("Claude", "Claude Helper (Renderer)", "/Applications/Claude.app/Contents/MacOS/Claude"):
-            run.return_value.stdout = name
-            self.assertRaises(watch.ActionError, watch.claude_closed)
+            self.processes(run, "50 1 " + name)
+            self.assertRaises(watch.CacheBusy, watch.claude_closed)
+
+    @patch.object(watch.subprocess, "run")
+    def test_browser_and_helper_ancestry(self, run):
+        self.processes(run, "50 1 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+                       "51 50 /Applications/Claude.app/Contents/Helpers/chrome-native-host",
+                       "52 1 /Applications/Claude.app/Contents/MacOS/Claude",
+                       "53 52 Claude Helper (Renderer)")
+        host, desktop, helper = watch.cache_blockers()
+        self.assertEqual(host["name"], "chrome-native-host")
+        self.assertTrue(host["browser"])
+        self.assertEqual([p["pid"] for p in host["chain"]], [51, 50])
+        self.assertEqual(helper["chain"], desktop["chain"])
+        self.assertEqual(helper["chain"][0]["pid"], 52)
+
+    @patch.object(watch.subprocess, "run")
+    def test_unknown_or_unreadable_processes(self, run):
+        self.processes(run, "91 1 /Applications/Claude.app/Contents/Helpers/chrome-native-host")
+        self.assertRaises(watch.CacheBusy, watch.claude_closed)
+        run.return_value.stdout = ""
+        self.assertRaises(watch.ActionError, watch.cache_blockers)
+        run.return_value.returncode = 1
+        self.assertRaises(watch.ActionError, watch.cache_blockers)
 
 
 class RemediationTests(unittest.TestCase):
@@ -276,7 +305,7 @@ class RemediationTests(unittest.TestCase):
         self.file = self.cache / "0123456789abcdef_0"
         self.write_key(self.file, watch.SIFT)
         for mock in (patch.object(watch, "STATE", self.home), patch.object(watch, "SUPPORT", self.home),
-                     patch.object(Path, "home", return_value=self.home), patch.object(watch, "claude_closed"),
+                     patch.object(Path, "home", return_value=self.home), patch.object(watch, "cache_blockers", return_value=[]),
                      patch.object(watch, "HOSTS", self.home / "hosts")):
             mock.start()
             self.addCleanup(mock.stop)
@@ -288,6 +317,22 @@ class RemediationTests(unittest.TestCase):
     def apply(self, action):
         plan = watch.remediate(action)
         return watch.remediate(action, plan["token"])
+
+    def test_quit_then_retry(self):
+        blockers = [{"name": "chrome-native-host", "pid": 91, "browser": True, "chain": []}]
+        watch.cache_blockers.return_value = blockers
+        plan = watch.remediate("quarantine")
+        self.assertEqual(plan["blockers"], blockers)
+        self.assertRaises(watch.CacheBusy, watch.remediate, "quarantine", plan["token"])
+        self.assertRaises(watch.CacheBusy, watch.remediate, "clean")
+        self.assertTrue(self.file.exists())
+        watch.cache_blockers.side_effect = [[], blockers]
+        self.assertRaises(watch.CacheBusy, watch.remediate, "quarantine", plan["token"])
+        self.assertTrue(self.file.exists())
+        watch.cache_blockers.side_effect = None
+        watch.cache_blockers.return_value = []
+        watch.remediate("quarantine", plan["token"])
+        self.assertFalse(self.file.exists())
 
     def test_round_trip(self):
         other = self.cache / "aaaaaaaaaaaaaaaa_0"

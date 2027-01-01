@@ -69,6 +69,7 @@ struct Snapshot: Decodable {
     @Published var busy = false
     @Published var checking = false
     @Published var acting = false
+    @Published var cacheWarning = ""
     @Published var feedback = ""
     @Published var schedule = Schedule.load()
     @Published var scanError = ""
@@ -289,6 +290,12 @@ struct Dashboard: View {
                     Text("No supported cache was found. This scan cannot assess the selected apps.")
                 } else if report.findings.isEmpty {
                     Text("No matching entries in the caches read.")
+                }
+                if report.findings.keys.contains(where: {
+                    $0 == "Claude Sift image s-cdn.anthropic.com" || $0 == "Claude Sift host s-cdn.anthropic.com"
+                }) {
+                    cacheNotice
+                    option("Quarantine Claude Sift entries","quarantine")
                 }
                 ForEach(report.findings.keys.sorted(),id:\.self) { label in
                     Divider()

@@ -60,8 +60,8 @@ struct FirstLaunch: View {
                             Button("Repair background monitor") { job.configure(true,model:model) }
                             Button("Remove background monitor") { job.configure(false,model:model) }
                         } label: {
-                            Text("Monitor").padding(.horizontal,10).padding(.vertical,4)
-                        }.fixedSize().padding(.horizontal,8).disabled(job.working)
+                            Text("Monitor").padding(.horizontal,18).padding(.vertical,4)
+                        }.fixedSize().disabled(job.working)
                     }
             } else {
                 VStack(alignment:.leading,spacing:20) {

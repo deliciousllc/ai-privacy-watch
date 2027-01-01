@@ -629,12 +629,51 @@ def confirm(action, details, token, message):
     require(token == expected, "The target changed. Review a fresh preview.")
 
 
+class CacheBusy(ActionError):
+    def __init__(self, blockers):
+        self.blockers = blockers
+        super().__init__("Claude processes are still running. No cache files changed.")
+
+
+def cache_blockers():
+    # Only executable names and parent IDs. Never inspect command-line arguments.
+    try:
+        result = subprocess.run(["/bin/ps", "-axww", "-o", "uid=,pid=,ppid=,comm="],
+                                capture_output=True, text=True, errors="replace", timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        raise ActionError("Could not inspect running apps. Retry before changing the cache.")
+    processes = {}
+    for line in result.stdout.splitlines():
+        fields = line.split(None, 3)
+        if len(fields) == 4 and fields[0] == str(os.getuid()):
+            processes[int(fields[1])] = (int(fields[2]), fields[3].strip())
+    require(result.returncode == 0 and os.getpid() in processes,
+            "Could not verify running apps. No cache files changed.")
+    blockers = []
+    for pid, (_, path) in processes.items():
+        name = Path(path).name
+        if "/Claude.app/Contents/" not in path and name != "Claude" and not name.startswith("Claude Helper"):
+            continue
+        browser = name == "chrome-native-host"
+        chain = []
+        current = pid
+        for _ in range(16):
+            if current not in processes:
+                break
+            parent, executable = processes[current]
+            if browser or Path(executable).name == "Claude":
+                chain.append({"pid": current, "path": executable})
+            if parent <= 1 or parent == current:
+                break
+            current = parent
+        blockers.append({"name": name, "pid": pid, "browser": browser, "chain": chain})
+    return blockers
+
+
 def claude_closed():
-    result = subprocess.run(["/bin/ps", "-axo", "comm="], capture_output=True, text=True)
-    require(result.returncode == 0 and result.stdout.strip() and not any(
-        "/Claude.app/" in line or Path(line.strip()).name == "Claude" or
-        Path(line.strip()).name.startswith("Claude Helper")
-        for line in result.stdout.splitlines()), "Quit Claude Desktop and its helpers, then try again.")
+    blockers = cache_blockers()
+    if blockers:
+        raise CacheBusy(blockers)
 
 
 def sift_entry(path):
@@ -650,7 +689,9 @@ def sift_entry(path):
 
 
 def cache_action(action, token):
-    claude_closed()
+    blockers = cache_blockers()
+    if blockers and (token or action != "quarantine"):
+        raise CacheBusy(blockers)
     root = SUPPORT / "Claude"
     vault = STATE / "Quarantine"
     check_path(vault)
@@ -690,6 +731,8 @@ def cache_action(action, token):
     preview = confirm(action, (source, entries), token,
                       f"{verb} {len(entries)} cache file(s) for {SIFT}?\n{source}\n\n{note}")
     if preview:
+        if blockers:
+            preview["blockers"] = blockers
         return preview
     claude_closed()
     if not restoring:
@@ -888,6 +931,8 @@ def main():
     if sys.argv[1:2] == ["remediate"]:
         try:
             result = remediate(*sys.argv[2:])
+        except CacheBusy as error:
+            result = {"error": str(error), "blockers": error.blockers}
         except ActionError as error:
             result = {"error": str(error)}
         except (OSError, ValueError, TypeError, AttributeError, KeyError):
