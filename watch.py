@@ -35,7 +35,33 @@ TRACKERS = ("sift.com", "siftscience.com", "segment.io", "segment.com", "datadog
 EXPERIMENTS = {"ab.chatgpt.com", "ab.openai.com", "statsig.openai.com"}
 
 
-def cache_key(stream):
+def rules_for_scan(file, errors):
+    if not file.exists():
+        return {}
+    rules = {}
+    try:
+        if file.stat().st_size > 131072:
+            raise ValueError
+        items = json.loads(file.read_text())
+        if not isinstance(items, list) or len(items) > 100:
+            raise ValueError
+        for rule in items:
+            name, host, prefix = rule["name"], rule["host"], rule["prefix"]
+            if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,47}", name)
+                    or len(host) > 253 or "." not in host
+                    or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", part) for part in host.split("."))
+                    or not re.fullmatch(r"(?:/[A-Za-z0-9_./%~-]{0,199})?", prefix)
+                    or type(rule["enabled"]) != bool):
+                raise ValueError
+            if rule["enabled"]:
+                rules.setdefault(host, []).append((prefix.encode(),name))
+    except (OSError, ValueError, KeyError, TypeError):
+        errors.append("Custom rules could not be read. Standard checks remain active.")
+        return {}
+    return rules
+
+
+def cache_key(stream, observe=None):
     header = stream.read(24)
     if len(header) != 24 or header[:8] != MAGIC:
         return
@@ -44,15 +70,17 @@ def cache_key(stream):
         return
     key = stream.read(length)
     # Chromium may prefix the actual URL with a partition key.
-    return classify(key)
+    return classify(key, observe)
 
 
-def classify(key):
+def classify(key, observe=None):
     match = re.fullmatch(rb"(?:\d+/\d+/)?(?:[^\s]+\s+)*https?://([a-zA-Z0-9.-]{1,253})(?::\d+)?([/?#][^\s]*)?", key)
     if not match:
         return
     host = match[1].decode().lower().rstrip(".")
     path = (match[2] or b"").split(b"?", 1)[0]
+    if observe:
+        observe(host, path.split(b"#", 1)[0] or b"/")
     if host == SIFT:
         return "Sift image" if path.startswith(b"/images/") else "Sift host", host
     if host == "claude.ai" and re.fullmatch(rb"/api/organizations/[^/]+/device_check_token/?", path):
@@ -70,12 +98,12 @@ def classify(key):
     return "cache host", host
 
 
-def native_keys(db):
+def native_keys(db, observe=None):
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True, timeout=0.25)) as conn:
         conn.execute("PRAGMA trusted_schema=OFF")
         for key, in conn.execute("SELECT request_key FROM cfurl_cache_response WHERE length(request_key)<=65536"):
             if isinstance(key, str):
-                result = classify(key.encode())
+                result = classify(key.encode(), observe)
                 if result:
                     yield result
 
@@ -353,6 +381,25 @@ def scan(old, now):
     enabled, seen, events = provider_scope(old, now, entries)
     def allowed(label):
         return owner(label, entries) in enabled
+    rule_file = STATE / "rules.json"
+    rules = rules_for_scan(rule_file, errors)
+    revision = rule_file.stat().st_mtime_ns if rule_file.exists() else 0
+    def matches(app, modified=None):
+        def record(host, path):
+            for prefix, name in rules.get(host, ()):
+                if not path.startswith(prefix):
+                    continue
+                label = f"{app} custom rule [{name}] {host}"
+                counts[label] = counts.get(label, 0) + 1
+                if (label not in seen or (modified is not None and modified > cutoff + 2)
+                        or (modified is None and counts[label] > old.get("last_scan_counts", {}).get(label, 0))):
+                    changes.add(label)
+                seen[label] = now
+        return record if rules else None
+    prior = old.get("report", {})
+    request = (STATE / "full-scan").stat().st_mtime_ns if (STATE / "full-scan").exists() else 0
+    full = (prior.get("revision") != revision or prior.get("request") != request or old.get("enabled") != sorted(enabled)
+            or now - prior.get("time", 0) >= 86400)
     cutoff = old.get("scan", 0) - 2
     names = [n for n in BUNDLES if allowed(n)]
     native = {k:v for k,v in NATIVE.items() if allowed(v)}
@@ -392,7 +439,7 @@ def scan(old, now):
             continue
         caches.append(app)
         try:
-            for kind, host in native_keys(db):
+            for kind, host in native_keys(db, matches(app)):
                 if bundle in custom_native and kind == "cache host":
                     continue
                 label = f"{app} {kind} {host}"
@@ -414,10 +461,10 @@ def scan(old, now):
                         continue
                     try:
                         modified = entry.stat(follow_symlinks=False).st_mtime
-                        if app in old.get("caches", []) and modified < cutoff and old.get("version") in (3, 4):
+                        if not full and app in old.get("caches", []) and modified < cutoff and old.get("version") in (3, 4):
                             continue
                         with open(entry.path, "rb") as stream:
-                            result = cache_key(stream)
+                            result = cache_key(stream, matches(app, modified))
                     except FileNotFoundError:
                         continue
                     if not result:
@@ -514,14 +561,57 @@ def scan(old, now):
                        (" component " in c or " local artifact " in c or " cache host " in c))}
         changes.update("Warning · " + err for err in set(errors) - set(old["errors"]))
         events.extend([now, label] for label in sorted(changes))
-    return dict(version=4, enabled=sorted(enabled), checks=checks, custom=sorted(active), apps=apps, access=access, unavailable=unavailable,
+    report = prior
+    if full:
+        report = dict(time=now, revision=revision, request=request, caches=sorted(set(caches)),
+                      failures=[e for e in errors if "cache" in e.lower()],
+                      findings={k:v for k,v in counts.items() if " custom rule [" in k or " cache host " not in k})
+    return dict(version=4, report=report, enabled=sorted(enabled), checks=checks, custom=sorted(active), apps=apps, access=access, unavailable=unavailable,
                 scan=now, caches=caches, components=current, artifacts=markers, seen=seen, errors=errors, events=events[-1000:],
                 last_scan_counts=counts), changes
 
 
+def manage_agent(enable):
+    """Install only the bundled scanner as a per-user job, or unload it."""
+    label = "local.ai-privacy-watch"
+    domain = f"gui/{os.getuid()}"
+    plist = Path.home() / "Library/LaunchAgents" / (label + ".plist")
+    def launch(*args):
+        return subprocess.run(["/bin/launchctl", *args], capture_output=True).returncode == 0
+    if enable:
+        migrate()
+        plist.parent.mkdir(parents=True, exist_ok=True)
+    previous = plist.read_bytes() if plist.exists() else None
+    loaded = launch("print", domain + "/" + label)
+    if loaded and not launch("bootout", domain + "/" + label):
+        raise RuntimeError("Could not stop the existing scanner")
+    if not enable:
+        plist.unlink(missing_ok=True)
+        return
+    temp = plist.with_suffix(".new")
+    try:
+        temp.write_bytes(plistlib.dumps(dict(Label=label, RunAtLoad=True, StartInterval=60,
+                         ThrottleInterval=2, ProcessType="Background", ProgramArguments=[sys.executable])))
+        temp.replace(plist)
+        if not launch("bootstrap", domain, str(plist)):
+            raise RuntimeError("Could not register the scanner")
+    except Exception:
+        if previous is not None:
+            temp.write_bytes(previous)
+            temp.replace(plist)
+            if loaded:
+                launch("bootstrap", domain, str(plist))
+        else:
+            plist.unlink(missing_ok=True)
+        raise
+
+
 def main():
     os.umask(0o077)
-    STATE.mkdir(mode=0o700, exist_ok=True)
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if getattr(sys, "frozen", False) and sys.argv[1:] in (["enable"], ["disable"]):
+        manage_agent(sys.argv[1] == "enable")
+        return
     if sys.argv[1:] == ["migrate"]:
         migrate()
         return

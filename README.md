@@ -1,14 +1,43 @@
 # AI Privacy Watch on macOS
 
-AI Privacy Watch samples local Mac app activity once a minute. The dashboard runs on macOS 14 or later. Building from source requires Apple Command Line Tools with Swift and /usr/bin/python3. There is no remote reporting, packet capture or HTTPS interception.
+AI Privacy Watch checks selected Mac apps for cached tracking indicators, changes to installed files, and new connections. Results stay on your Mac. It does not decrypt HTTPS traffic.
 
-[Download the latest source ZIP](https://github.com/deliciousllc/ai-privacy-watch/releases/latest/download/AI-Privacy-Watch-source.zip) · [Release notes](https://github.com/deliciousllc/ai-privacy-watch/releases/latest)
+## Install on Apple silicon
 
-## Get started
+**[Download AI Privacy Watch for Apple silicon](https://github.com/deliciousllc/ai-privacy-watch/releases/latest/download/AI-Privacy-Watch-Apple-Silicon.zip)** · [Release notes and checksums](https://github.com/deliciousllc/ai-privacy-watch/releases/latest)
 
-This is a source release. You build the app locally. If you need Apple’s Command Line Tools, run `xcode-select --install` in Terminal and complete the installation first.
+Requires an Apple silicon Mac (M-series) running macOS 14 or later. The ZIP contains the app and its own scanner runtime. You do not need Xcode, Homebrew or Python.
 
-Unzip the source and open Terminal in that folder. Review the scripts, then run `bash install.sh`. The installer builds the dashboard in your user Applications folder and installs a per-user login job. It leaves system permissions, hosts entries and vendor settings alone. Allow the first scan to finish.
+1. Unzip the download. Move AI Privacy Watch into Applications or your user Applications folder before opening it.
+2. Open the app and choose **Enable background monitor**. This registers a per-user login job. If you already have a source installation, this replaces its job and keeps your choices.
+3. Open **Providers** and add the apps you want to check. On a new installation, the monitor waits for your selection.
+4. Choose **Full scan** to open **Beacon scan**. A large cache may take a minute to read.
+
+**Apple verification:** This build is ad-hoc signed. It has no Apple Developer ID signature or notarization. Gatekeeper may prevent opening it. If blocked, keep macOS security enabled and use the reviewed source build or the agent instructions below. A checksum verifies that the file matches the release, not who built it.
+
+## Have an agent install it
+
+Copy the following into a local coding agent that has permission to install apps on your Mac.
+
+> Install AI Privacy Watch from https://github.com/deliciousllc/ai-privacy-watch/releases/latest. Check my macOS version and CPU. Read the release notes and verify the download SHA-256 against the published checksum. On Apple silicon, unzip the compiled app into my user Applications folder and open it normally. Keep Gatekeeper and quarantine intact. If blocked or on Intel, download the matching source ZIP, review the scripts and run bash install.sh from its extracted folder if Apple Command Line Tools are already available. Ask before installing developer tools. Preserve existing choices and history. Do not change my hosts file, vendor settings or privacy permissions. Leave new provider choices to me. Show me where to enable the monitor and run a full scan. Tell me what you verified and any steps still required.
+
+## Beacon scan and detection rules
+
+The full scan reads supported cache keys for selected providers. It runs when the selection or rules change, daily while active, and on demand. The background job checks for changes every minute. The timestamp on Beacon scan shows the last full scan.
+
+Counts refer to cache entries, not confirmed transmissions or installed software. A hit might be an old request, a failed request, or a usage dashboard. Check the coverage list and any read errors. An empty result cannot rule out tracking. Use the Overview protection checks and your firewall to investigate current behavior.
+
+In **Detection rules → Add rule**, give the rule a short name and an exact hostname such as `metrics.example.org`. Optionally restrict it to a case-sensitive path prefix such as `/images/`. Leave out the scheme, query strings and personal information. The host does not match subdomains automatically. Enable, edit or remove your rules here. Custom rules are local and additive. One entry may match both a built-in check and a custom rule. Removing a rule leaves previously recorded events subject to normal retention.
+
+## Build locally from source
+
+[Download the latest source ZIP](https://github.com/deliciousllc/ai-privacy-watch/releases/latest/download/AI-Privacy-Watch-source.zip). Use macOS 14 or later with Apple Command Line Tools, including Swift and /usr/bin/python3. If needed, run `xcode-select --install` and complete the installation first. The source build targets the local CPU. Intel is untested.
+
+Unzip the source, open Terminal in the extracted folder and review the scripts. Run `bash install.sh`. The installer builds the dashboard and installs a per-user login job. It leaves system permissions, hosts entries and vendor settings alone.
+
+To reproduce the bundled Apple silicon package, use an Apple silicon Mac with Command Line Tools and uv. Run `bash package.sh`. This downloads CPython 3.12.16 and build tools pinned in build-requirements.txt into a temporary environment. License notices for Python and PyInstaller are included in the app resources.
+
+## Provider selection
 
 On first launch, open **Providers** and select **Add** beside each suggested provider you want to monitor. Installed badges check for Mac app bundles. Command-line tools can exist independently. Choose **Add provider…** for another application directly in /Applications or ~/Applications. Enter its display name. This adds a separate entry for that app.
 
@@ -20,11 +49,11 @@ On first launch, open **Providers** and select **Add** beside each suggested pro
 
 Custom apps use their exact bundle path for process attribution. The monitor checks the standard Chromium cache under the app name and Apple URL cache under the bundle ID. Nonstandard profiles, standalone command-line programs and activity within a web browser may escape detection. No browser history or custom app credentials are needed.
 
-Share the source archive only. Keep the local Application Support folder private. It contains your provider selections and observations, and may also contain quarantined files.
+Share the public release links. Keep the local Application Support folder private. It contains your provider selections and observations, and may also contain quarantined files.
 
 ## Native dashboard
 
-Open **AI Privacy Watch** in your user Applications folder. The existing login job runs independently when the dashboard is closed. The window refreshes every ten seconds. **Scan now** asks launchd to start that same job. The dashboard saves selections in monitoring.json, manages your provider list, reads the snapshot and saves hashes of reviewed event IDs in local preferences.
+Open **AI Privacy Watch** in your user Applications folder. The existing login job runs independently when the dashboard is closed. The window refreshes every ten seconds. **Full scan** asks launchd to run the same job with a fresh cache inventory. The dashboard saves selections in monitoring.json, manages your provider list, reads the snapshot and saves hashes of reviewed event IDs in local preferences.
 
 - **Review** shows components, permission changes, inspection tools, tracking indicators and warnings. First observations can include older components. Select **Reviewed** to clear an item from the queue. Show reviewed findings to reopen an item. Later events have separate IDs.
 - **Activity** includes routine TCP and cache observations. **Destinations** lists recent app and destination pairs. Native caches are revisited in full, so the last observation can be much later than the request.
@@ -47,12 +76,12 @@ The installer builds locally and ad-hoc signs the bundle. For a live smoke test 
 
 ```bash
 work=$(mktemp -d)
-swiftc -parse-as-library -D DASHBOARD_TEST Dashboard.swift Providers.swift -o "$work/test" && "$work/test" "$work/overview.png"
+swiftc -parse-as-library -D DASHBOARD_TEST Dashboard.swift Providers.swift Rules.swift -o "$work/test" && "$work/test" "$work/overview.png"
 ```
 
-To remove the dashboard, quit it and move the app to Trash. To remove the monitor as well, follow the login job instructions below. The dashboard requires the current monitor snapshot format.
+For a compiled installation, choose **Monitor → Remove background monitor** before quitting and moving the app to Trash. To remove the monitor as well, follow the login job instructions below. The dashboard requires the current monitor snapshot format.
 
-## Check status
+## Check status from the source folder
 
 ```bash
 /usr/bin/python3 -I -B watch.py status
@@ -64,7 +93,7 @@ Look for a recent scan and exit code 0. If you applied the optional Sift block, 
 
 ## Review observations
 
-- Every 60 seconds while logged in, launchd runs a private copy of [watch.py](watch.py). macOS can delay background jobs. It exits after each scan.
+- Every 60 seconds while logged in, launchd runs the bundled scanner or the source installation’s private copy of [watch.py](watch.py). macOS can delay background jobs. It exits after each scan.
 - Read the last 30 changes with the status command. For all local observations open `~/Library/Application Support/AI Privacy Watch/status.json`. Keep it private. Hostnames and IPs may identify work or services. No upload. The file retains up to 1,000 events for 30 days, 30 days of recently observed destinations, current components, warnings and latest scan counts. The first scan is silent. Subsequent Chromium counts cover changed files only.
 - The scanner reads Chromium cache keys in memory, including URLs that may contain query data. It saves only the hostname and a category. A cache entry can be stale or result from a failed request. It cannot prove receipt, payload or execution. It skips unsupported formats, missing caches and keys over 64 KiB. Cache timestamps may change on reuse.
 - Review notifications for new cache hosts, Sift image or device-check cache changes, new selected top-level app components, or new warnings. macOS notification settings for the script host may suppress alerts. A newly seen host or file is a lead. Check for an app update or recently opened integration before blocking anything.

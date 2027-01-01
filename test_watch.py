@@ -16,6 +16,59 @@ def parse(url):
 
 
 class WatchTests(unittest.TestCase):
+    def test_custom_rules(self):
+        with tempfile.TemporaryDirectory() as d:
+            file = Path(d)/"rules.json"
+            errors = []
+            rule = dict(name="Demo",host="example.org",prefix="/images/",enabled=True)
+            file.write_text(json.dumps([rule]))
+            self.assertEqual(watch.rules_for_scan(file,errors),{"example.org":[(b"/images/","Demo")]})
+            file.write_text(json.dumps([{**rule,"enabled":False}]))
+            self.assertEqual(watch.rules_for_scan(file,errors),{})
+            self.assertFalse(errors)
+            for prefix in ("/?secret", ".*", "/(a+)+"):
+                file.write_text(json.dumps([{**rule,"prefix":prefix}]))
+                self.assertFalse(watch.rules_for_scan(file,errors))
+                self.assertTrue(errors)
+            paths = []
+            watch.classify(b"https://example.org/images/icon?secret=private",lambda h,p:paths.append((h,p)))
+            self.assertEqual(paths,[("example.org",b"/images/icon")])
+
+    def test_full_scan_recounts_existing_beacons(self):
+        with tempfile.TemporaryDirectory() as d, patch.object(watch,"STATE",Path(d)), \
+             patch.object(watch,"SUPPORT",Path(d)), patch.object(watch,"CACHES",Path(d)), \
+             patch.object(watch,"inventory",return_value={}), patch.object(watch,"components",return_value=[]), \
+             patch.object(watch.subprocess,"check_output",return_value=""), patch.object(watch.subprocess,"run"):
+            (Path(d)/"monitoring.json").write_text(json.dumps([dict(id="cursor",enabled=True,removed=False,cleared=0)]))
+            cache = Path(d)/"Cursor/Cache/Cache_Data"
+            cache.mkdir(parents=True)
+            for i in range(12):
+                key = f"1/0/https://s-cdn.anthropic.com/images/{i}.gif?secret=private".encode()
+                (cache/f"{i}_0").write_bytes(MAGIC + bytes(4) + len(key).to_bytes(4,"little") + bytes(8) + key)
+            now = watch.time.time() + 10
+            first,_ = watch.scan({},now)
+            self.assertEqual(first["report"]["findings"], {"Cursor Sift image s-cdn.anthropic.com":12})
+            self.assertNotIn("private",str(first["report"]))
+            (cache/"0_0").unlink()
+            same,_ = watch.scan(first,now+60)
+            self.assertEqual(same["report"],first["report"])
+            (Path(d)/"full-scan").touch()
+            new,_ = watch.scan(same,now+120)
+            self.assertEqual(list(new["report"]["findings"].values()),[11])
+            rule = dict(name="My check",host=watch.SIFT,prefix="/images/",enabled=True)
+            (Path(d)/"rules.json").write_text(json.dumps([rule]))
+            custom,_ = watch.scan(new,now+130)
+            self.assertEqual(len(custom["report"]["findings"]),2)
+            self.assertEqual(custom["report"]["findings"]["Cursor custom rule [My check] s-cdn.anthropic.com"],11)
+            rule.update(enabled=False)
+            (Path(d)/"rules.json").write_text(json.dumps([rule]))
+            watch.os.utime(Path(d)/"rules.json",(now+140,now+140))
+            off,_ = watch.scan(custom,now+140)
+            self.assertEqual(off["report"]["findings"],new["report"]["findings"])
+            (Path(d)/"monitoring.json").write_text("[]")
+            paused,_ = watch.scan(new,now+180)
+            self.assertFalse(paused["report"]["findings"])
+
     def test_migrate_once(self):
         with tempfile.TemporaryDirectory() as d, patch.object(watch,"STATE",Path(d)):
             config = Path(d)/"monitoring.json"

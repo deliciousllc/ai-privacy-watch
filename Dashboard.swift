@@ -29,6 +29,7 @@ struct Event: Decodable, Identifiable {
         label = try pair.decode(String.self)
     }
     var category: String {
+        if label.contains(" custom rule [") { return "Review" }
         if label.contains(" TCP ") { return "TCP" }
         if label.contains(" cache host ") { return "Cache" }
         if label.contains(" observed child ") { return "Process" }
@@ -40,7 +41,13 @@ struct Event: Decodable, Identifiable {
     }
     var important: Bool { !["TCP","Cache","Artifact"].contains(category) }
 }
+struct CacheReport: Decodable {
+    let time: Double
+    let caches, failures: [String]
+    let findings: [String:Int]
+}
 struct Snapshot: Decodable {
+    let report: CacheReport?
     let enabled: [String]?
     let checks: [String:String]?
     let scan: Double
@@ -52,6 +59,7 @@ struct Snapshot: Decodable {
 }
 @MainActor final class Monitor: ObservableObject {
     @Published var page: Page = .overview
+    @Published var rules = RuleBook()
     @Published var providerList = ProviderList()
     @Published var query = ""
     @Published var source = "All sources"
@@ -87,6 +95,13 @@ struct Snapshot: Decodable {
         if reviewed.contains(event.id) { reviewed.remove(event.id) } else { reviewed.insert(event.id) }
         save()
     }
+    func fullScan() {
+        do {
+            try Data(UUID().uuidString.utf8).write(to:folder.appendingPathComponent("full-scan"), options:.atomic)
+            page = .report
+            scan()
+        } catch { scanError = "Could not request a full scan." }
+    }
     private var queued = false
     func scan() {
         guard !busy else { queued = true; return }
@@ -102,7 +117,7 @@ struct Snapshot: Decodable {
                 if queued { queued = false; scan() }
             }
             do { try task.run() } catch { scanError = "Could not contact launchd."; return }
-            for _ in 0..<30 {
+            for _ in 0..<120 {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
                 reload()
                 if data?.scan != prior { return }
@@ -114,10 +129,12 @@ struct Snapshot: Decodable {
 }
 
 enum Page: String, CaseIterable, Identifiable {
-    case overview = "Overview", review = "Review", history = "Activity", network = "Destinations", apps = "Applications", permissions = "Permissions", providers = "Providers"
+    case overview = "Overview", review = "Review", history = "Activity", network = "Destinations", apps = "Applications", permissions = "Permissions", providers = "Providers", report = "Beacon scan", rules = "Detection rules"
     var id: String { rawValue }
     var symbol: String {
         switch self {
+        case .rules: return "slider.horizontal.3"
+        case .report: return "antenna.radiowaves.left.and.right"
         case .providers: return "plus.app"
         case .overview: return "square.grid.2x2"
         case .review: return "tray"
@@ -181,7 +198,7 @@ struct Dashboard: View {
                 HStack {
                     Text(page.rawValue).font(.title.bold())
                     Spacer()
-                    Button(model.busy ? "Scanning…" : "Scan now",systemImage:"arrow.clockwise") { model.scan() }
+                    Button(model.busy ? "Scanning…" : "Full scan",systemImage:"arrow.clockwise") { model.fullScan() }
                         .disabled(model.busy)
                 }.padding(.horizontal,24).frame(height:64)
                 Divider()
@@ -197,6 +214,8 @@ struct Dashboard: View {
                             TextField("Filter by app, host or keyword",text:$model.query).textFieldStyle(.roundedBorder)
                         }
                         switch page {
+                        case .rules: rulePanel()
+                        case .report: report(d)
                         case .providers: providers(d)
                         case .overview: overview(d)
                         case .review:
@@ -238,6 +257,48 @@ struct Dashboard: View {
             }.padding(16).frame(maxWidth:.infinity).background(accent.opacity(0.09),in:RoundedRectangle(cornerRadius:14))
         }.buttonStyle(.plain)
     }
+    @ViewBuilder func report(_ d:Snapshot) -> some View {
+        if d.enabled?.isEmpty != false {
+            Panel("Choose what to scan") {
+                Text("Add or resume a provider to scan its supported caches on this Mac.")
+                Button("Choose providers") { page = .providers }
+            }
+        } else if let report = d.report {
+            Panel("Cached tracking indicators") {
+                Text("Full scan  ·  " + Date(timeIntervalSince1970:report.time).formatted(date:.abbreviated,time:.standard)).foregroundStyle(.secondary)
+                if !report.failures.isEmpty { Text("Partial results").foregroundStyle(.orange); lines(report.failures) }
+                if report.caches.isEmpty {
+                    Text("No supported cache was found. This scan cannot assess the selected apps.")
+                } else if report.findings.isEmpty {
+                    Text("No matching entries in the caches read.")
+                }
+                ForEach(report.findings.keys.sorted(),id:\.self) { label in
+                    Divider()
+                    HStack {
+                        VStack(alignment:.leading,spacing:5) {
+                            Text(label.replacingOccurrences(of:" Sift image ",with:" · Sift beacon image · ")).bold().textSelection(.enabled)
+                            Text(advice(label)).font(.callout).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Text(String(report.findings[label] ?? 0)).font(.title2.monospacedDigit().bold())
+                    }
+                }
+                Text("Counts are cached entries. A hit can be old or reflect a failed request. It cannot prove delivery or show what a server retained.").foregroundStyle(.secondary)
+            }
+            Panel("Coverage") {
+                Text(report.caches.joined(separator:"  ·  "))
+                Text("Only the listed caches were found. Unsupported formats, uncached requests and private sessions can be missed. Scanning leaves app data unchanged.").foregroundStyle(.secondary)
+                Button("Manage providers") { page = .providers }
+            }
+        } else { Text("Choose Full scan to check existing cache entries.") }
+    }
+    func advice(_ label:String) -> String {
+        if label.contains(" custom rule [") { return "This matched a local rule. Review the domain and compare it with the app’s documented services." }
+        if label.contains(" Sift ") { return "Check the Sift block on Overview. Old entries can remain after blocking. Verify new connections with your firewall." }
+        if label.contains(" device check ") { return "Review device data settings and check for app updates. This URL alone cannot confirm that a check ran." }
+        if label.contains("experimentation") { return "This can be a feature flag lookup. Review the provider’s data collection preferences." }
+        return "Review analytics and crash reporting preferences. Usage dashboards and embedded sites can also generate these entries."
+    }
     func overview(_ d:Snapshot) -> some View {
         Group {
             HStack(spacing:12) {
@@ -248,6 +309,7 @@ struct Dashboard: View {
             if !model.providerList.monitored.contains(where:{$0.enabled}) {
                 Button("Choose providers",systemImage:"plus.app") { page = .providers }
             }
+            Button("View cached tracking indicators",systemImage:"antenna.radiowaves.left.and.right") { page = .report }
             Panel("Protection checks") {
                 ForEach(["Sift hosts block","Claude Code opt-outs","Codex analytics opt-out"].filter { d.checks?[$0] != nil },id:\.self) { title in
                     let state = d.checks?[title] ?? "Unverified"
@@ -381,6 +443,12 @@ struct Dashboard: View {
         _ = NSApplication.shared
         let output = URL(fileURLWithPath:CommandLine.arguments[1])
         let temp = output.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
+        var book = RuleBook(url:temp)
+        var rule = DetectionRule(name:"Example",host:"metrics.example.org",prefix:"/log")
+        precondition(book.save([rule]) && RuleBook(url:temp).items.count == 1)
+        rule.host = "https://bad.example.org"
+        precondition(!book.save([rule]))
+        try FileManager.default.removeItem(at:temp)
         var list = ProviderList(file:temp)
         precondition(list.firstRun && list.monitored.isEmpty)
         var entry = suggestions[0]
@@ -449,7 +517,13 @@ struct Dashboard: View {
 @main struct PrivacyApp: App {
     @StateObject var monitor = Monitor()
     var body: some Scene {
-        Window("AI Privacy Watch", id:"main") { Dashboard(model:monitor) }.defaultSize(width:1040,height:740)
+        Window("AI Privacy Watch", id:"main") {
+            #if BUNDLED
+            FirstLaunch(model:monitor)
+            #else
+            Dashboard(model:monitor)
+            #endif
+        }.defaultSize(width:1040,height:740)
     }
 }
 #endif
