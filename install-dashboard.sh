@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")"
+name="AI Privacy Watch"
+destination="$HOME/Applications/$name.app"
+mkdir -p "$HOME/Applications"
+work=$(mktemp -d "$TMPDIR/ai-watch.XXXXXX")
+app="$work/$name.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+swiftc -target "$(uname -m)-apple-macosx14.0" -parse-as-library Dashboard.swift Providers.swift -o "$app/Contents/MacOS/PrivacyWatch"
+mkdir "$work/AppIcon.iconset"
+swift Icon.swift "$work/AppIcon.iconset"
+iconutil -c icns "$work/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
+cat > "$app/Contents/Info.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>local.ai-privacy-watch.dashboard</string>
+<key>CFBundleName</key><string>AI Privacy Watch</string>
+<key>CFBundleExecutable</key><string>PrivacyWatch</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>CFBundleShortVersionString</key><string>1.2</string>
+<key>CFBundleVersion</key><string>3</string>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+PLIST
+plutil -lint "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"
+if [[ -e "$destination" ]]; then
+  [[ "$(plutil -extract CFBundleIdentifier raw "$destination/Contents/Info.plist")" == local.ai-privacy-watch.dashboard ]]
+  mv "$destination" "$work/previous.app"
+fi
+if ! mv "$app" "$destination"; then
+  if [[ -d "$work/previous.app" ]]; then mv "$work/previous.app" "$destination"; fi
+  exit 1
+fi
+echo "Installed $destination"
